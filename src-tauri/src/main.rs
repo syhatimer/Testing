@@ -1,0 +1,723 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+#[cfg(not(windows))]
+compile_error!("WebViewer2 requires Windows WebView2.");
+
+mod data;
+mod live;
+mod store;
+
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use tauri::{
+    State, AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, PhysicalPosition, PhysicalSize,
+    Position, Size, Theme, Url, WebviewUrl, Window, WindowEvent,
+    webview::{NewWindowResponse, PageLoadEvent, WebviewBuilder},
+    window::{Effect, EffectsBuilder, WindowBuilder},
+};
+
+/// Height (logical px) of the UI webview: 40 tab strip + 44 toolbar.
+const CHROME_H: f64 = 84.0;
+
+struct Ext(Option<PathBuf>);
+
+/// IDs of the extensions loaded into the running WebView2 profile.
+struct Loaded(std::sync::Mutex<Vec<String>>);
+
+/// Whether the Mica backdrop could be applied (Windows 11 only).
+struct Mica(bool);
+
+/// Extra height (logical px) the UI webview grows by while the address-bar suggestions are open.
+/// Page webviews slide down by the same amount so the list is not covered by them.
+struct Suggest(std::sync::Mutex<f64>);
+
+/// URL passed on the command line at first launch; the UI takes it once at startup.
+struct Launch(std::sync::Mutex<Option<String>>);
+
+// --- Session (open tabs + window bounds) ----------------------------------------
+
+#[derive(Clone, Serialize, Deserialize, Default)]
+struct WinState {
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    maximized: bool,
+}
+
+#[derive(Clone, Serialize, Deserialize, Default)]
+struct Session {
+    window: Option<WinState>,
+    tabs: Vec<String>,
+    active: usize,
+}
+
+struct SessionState(std::sync::Mutex<Session>);
+
+#[derive(Clone, Serialize)]
+struct TabUpdate {
+    id: String,
+    url: Option<String>,
+    title: Option<String>,
+    loading: Option<bool>,
+}
+
+fn label(id: &str) -> String {
+    format!("tab-{id}")
+}
+
+/// Every webview shares one WebView2 environment, so options must match.
+fn configure(
+    b: WebviewBuilder<tauri::Wry>,
+    ext: Option<&PathBuf>,
+) -> WebviewBuilder<tauri::Wry> {
+    let b = b.browser_extensions_enabled(true);
+
+    match ext {
+        Some(path) => b.extensions_path(path),
+        None => b,
+    }
+}
+
+//parses different url types
+fn normalize(input: &str, data: &data::Data) -> String {
+    let s = input.trim();
+    if let Ok(u) = Url::parse(s) {
+        if matches!(u.scheme(), "http" | "https" | "file" | "chrome-extension") {
+            return s.to_string();
+        }
+    }
+    if !s.contains(char::is_whitespace) {
+        if s.starts_with("localhost") {
+            return format!("http://{s}");
+        }
+        if s.contains('.') {
+            return format!("https://{s}");
+        }
+    }
+    data.search_url(s)
+}
+
+/// Finds the first usable argument (URL or file path) and returns it as a URL.
+/// args[0] is the executable itself and is skipped.
+fn url_from_args(args: &[String], cwd: Option<&Path>) -> Option<String> {
+    for a in args.iter().skip(1) {
+        let a = a.trim().trim_matches('"');
+        if a.is_empty() || a.starts_with('-') {
+            continue;
+        }
+        if let Ok(u) = Url::parse(a) {
+            if matches!(u.scheme(), "http" | "https" | "file" | "chrome-extension") {
+                return Some(u.to_string());
+            }
+        }
+        // Not a URL: treat it as a file path ("C:\x\a.html" parses as scheme "c", so it lands here).
+        let mut p = PathBuf::from(a);
+        if p.is_relative() {
+            if let Some(c) = cwd {
+                p = c.join(p);
+            }
+        }
+        if let Ok(full) = p.canonicalize() {
+            let s = full.to_string_lossy();
+            let clean = PathBuf::from(s.strip_prefix(r"\\?\").unwrap_or(&s));
+            if let Ok(u) = Url::from_file_path(&clean) {
+                return Some(u.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn apply_theme(window: &Window, theme: &str) {
+    let t = match theme {
+        "light" => Some(Theme::Light),
+        "dark" => Some(Theme::Dark),
+        _ => None, // follow the system
+    };
+    let _ = window.set_theme(t);
+}
+
+fn layout(window: &Window) {
+    let (Ok(scale), Ok(px)) = (window.scale_factor(), window.inner_size()) else {
+        return;
+    };
+    let size = px.to_logical::<f64>(scale);
+    let content_h = (size.height - CHROME_H).max(0.0);
+    let extra = *window.app_handle().state::<Suggest>().0.lock().unwrap();
+    for (name, wv) in window.app_handle().webviews() {
+        if name == "ui" {
+            let _ = wv.set_size(Size::Logical(LogicalSize::new(
+                size.width,
+                CHROME_H + extra,
+            )));
+        } else if name.starts_with("tab-") {
+            // Only moved, not resized: the page keeps its layout while the suggestion list is open.
+            let _ = wv.set_position(Position::Logical(LogicalPosition::new(
+                0.0,
+                CHROME_H + extra,
+            )));
+            let _ = wv.set_size(Size::Logical(LogicalSize::new(size.width, content_h)));
+        }
+    }
+}
+
+fn show_only(app: &AppHandle, id: &str) {
+    let keep = label(id);
+    for (name, wv) in app.webviews() {
+        if name.starts_with("tab-") {
+            if name == keep {
+                let _ = wv.show();
+                let _ = wv.set_focus();
+            } else {
+                let _ = wv.hide();
+            }
+        }
+    }
+}
+
+fn emit_tab(app: &AppHandle, update: TabUpdate) {
+    let _ = app.emit("tab-updated", update);
+}
+
+// --- Session helpers --------------------------------------------------------------
+
+fn session_path(app: &AppHandle) -> Option<PathBuf> {
+    app.path().app_data_dir().ok().map(|d| d.join("session.json"))
+}
+
+fn read_session(app: &AppHandle) -> Session {
+    session_path(app)
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+/// Writes the in-memory session to disk (tmp file + rename, so a crash cannot leave half a file).
+fn persist(app: &AppHandle) {
+    let s = app.state::<SessionState>().0.lock().unwrap().clone();
+    let Some(path) = session_path(app) else { return };
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Ok(json) = serde_json::to_string_pretty(&s) {
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, json).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+        }
+    }
+}
+
+/// Remembers the window bounds in memory (the disk write happens on exit).
+fn track_window(window: &Window) {
+    // A minimized window reports bogus coordinates.
+    if window.is_minimized().unwrap_or(false) {
+        return;
+    }
+    let (Ok(pos), Ok(size)) = (window.outer_position(), window.inner_size()) else {
+        return;
+    };
+    let maximized = window.is_maximized().unwrap_or(false);
+    let st = window.app_handle().state::<SessionState>();
+    let mut s = st.0.lock().unwrap();
+    let ws = s.window.get_or_insert_with(Default::default);
+    ws.maximized = maximized;
+    // While maximized, keep the last normal bounds so "restore" goes back to them.
+    if !maximized {
+        ws.x = pos.x;
+        ws.y = pos.y;
+        ws.width = size.width;
+        ws.height = size.height;
+    }
+}
+
+/// True if the window's top edge is still reachable on one of the connected monitors.
+fn on_screen(window: &Window, ws: &WinState) -> bool {
+    window
+        .available_monitors()
+        .map(|ms| {
+            ms.iter().any(|m| {
+                let (p, s) = (m.position(), m.size());
+                let cx = ws.x + (ws.width as i32) / 2;
+                cx >= p.x
+                    && cx < p.x + s.width as i32
+                    && ws.y >= p.y
+                    && ws.y < p.y + s.height as i32 - 50
+            })
+        })
+        .unwrap_or(false)
+}
+
+fn restore_window(window: &Window, ws: &WinState) {
+    if ws.width > 0 && ws.height > 0 {
+        let _ = window.set_size(PhysicalSize::new(ws.width, ws.height));
+        if on_screen(window, ws) {
+            let _ = window.set_position(PhysicalPosition::new(ws.x, ws.y));
+        }
+    }
+    if ws.maximized {
+        let _ = window.maximize();
+    }
+}
+
+///loads a session from persistent storage.
+#[tauri::command]
+fn load_session(app: AppHandle) -> Session {
+    app.state::<SessionState>().0.lock().unwrap().clone()
+}
+
+///Deletes the session from persistent storage to prevent unnecessary data retention.
+#[tauri::command]
+fn delete_session(app: AppHandle, state: State<'_, SessionState>) -> Result<(), String> {
+    //Lock and completely reset the in-memory runtime session state
+    {
+        let mut session_lock = state.0.lock().map_err(|e| e.to_string())?;
+        *session_lock = Session::default(); 
+    }
+
+    //Overwrite the physical session.json file with the empty baseline data
+    persist(&app);
+
+    //Optional hard-deletion: Clean up the session file completely from the disk
+    if let Some(path) = session_path(&app) {
+        if path.exists() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    Ok(())
+}
+
+///saves the open tabs into persistent storage.
+#[tauri::command]
+fn save_tabs(app: AppHandle, tabs: Vec<String>, active: usize) {
+    {
+        let st = app.state::<SessionState>();
+        let mut s = st.0.lock().unwrap();
+        s.tabs = tabs;
+        s.active = active;
+    }
+    persist(&app);
+}
+
+///takes the apps launch argument
+#[tauri::command]
+fn take_launch_url(app: AppHandle) -> Option<String> {
+    app.state::<Launch>().0.lock().unwrap().take()
+}
+
+/// creates a new tab. This function handles about: urls seperately, to parse them to their actual
+///local path. for extension settings, it prevents their redirection to chrome exclusive urls.
+#[tauri::command]
+async fn new_tab(app: AppHandle, id: String, url: String) -> Result<(), String> {
+    let window = app.get_window("main").ok_or("main window missing")?;
+    let scale = window.scale_factor().map_err(|e| e.to_string())?;
+    let size = window
+        .inner_size()
+        .map_err(|e| e.to_string())?
+        .to_logical::<f64>(scale);
+    let target = match url.as_str() {
+        "about:extensions" => WebviewUrl::App("extensions.html".into()),
+        "about:settings" => WebviewUrl::App("settings.html".into()),
+        "about:new" => WebviewUrl::App("new.html".into()),
+        "about:licenses" => WebviewUrl::App("licenses.html".into()),
+        _ => {
+            let data = app.state::<data::Data>();
+            WebviewUrl::External(
+                normalize(&url, &data)
+                    .parse::<Url>()
+                    .map_err(|e| e.to_string())?,
+            )
+        }
+    };
+
+    let (a1, i1) = (app.clone(), id.clone());
+    let (a2, i2) = (app.clone(), id.clone());
+    let (a3, i3) = (app.clone(), id.clone());
+    let a4 = app.clone();
+
+    let builder = WebviewBuilder::new(label(&id), target)
+        .on_navigation(move |u| {
+            // Some extension pages get bounced to Chrome's built-in new tab page
+            // (chrome-search://local-ntp/...), which doesn't exist in WebView2
+            if u.scheme() == "chrome-search" {
+                return false;
+            }
+            emit_tab(
+                &a1,
+                TabUpdate {
+                    id: i1.clone(),
+                    url: Some(u.to_string()),
+                    title: None,
+                    loading: None,
+                },
+            );
+            true
+        })
+        .on_page_load(move |_, p| {
+            emit_tab(
+                &a2,
+                TabUpdate {
+                    id: i2.clone(),
+                    url: Some(p.url().to_string()),
+                    title: None,
+                    loading: Some(matches!(p.event(), PageLoadEvent::Started)),
+                },
+            );
+        })
+        .on_document_title_changed(move |_, title| {
+            emit_tab(
+                &a3,
+                TabUpdate {
+                    id: i3.clone(),
+                    url: None,
+                    title: Some(title),
+                    loading: None,
+                },
+            );
+        })
+        // target=_blank and window.open become new tabs.
+        .on_new_window(move |u, _| {
+            let _ = a4.emit("open-tab", u.to_string());
+            NewWindowResponse::Deny
+        });
+
+    window
+        .add_child(
+            configure(builder, None),
+            LogicalPosition::new(0.0, CHROME_H),
+            LogicalSize::new(size.width, (size.height - CHROME_H).max(0.0)),
+        )
+        .map_err(|e| e.to_string())?;
+    show_only(&app, &id);
+    Ok(())
+}
+
+///shows the given tabs contents.
+#[tauri::command]
+async fn activate_tab(app: AppHandle, id: String) {
+    show_only(&app, &id);
+}
+
+///closes a tab.
+#[tauri::command]
+fn close_tab(app: AppHandle, id: String) -> Result<(), String> {
+    if let Some(wv) = app.get_webview(&label(&id)) {
+        wv.close()
+            .map_err(|e| format!("Failed to close tab {id}: {e}"))?;
+    }
+
+    Ok(())
+}
+
+///trigers the closing of the app. This happens for example, when the last tab is closed.
+#[tauri::command]
+fn exit_app(app: tauri::AppHandle) {
+    persist(&app);
+    app.exit(0);
+}
+
+///this is the navigation bar.
+#[tauri::command]
+async fn navigate(app: AppHandle, id: String, input: String) -> Result<(), String> {
+    let wv = app.get_webview(&label(&id)).ok_or("no such tab")?;
+    let url = {
+        let data = app.state::<data::Data>();
+        normalize(&input, &data)
+            .parse::<Url>()
+            .map_err(|e| e.to_string())?
+    };
+    wv.navigate(url).map_err(|e| e.to_string())
+}
+
+///this is the navbar
+#[tauri::command]
+async fn nav(app: AppHandle, id: String, action: String) -> Result<(), String> {
+    let wv = app.get_webview(&label(&id)).ok_or("no such tab")?;
+    let js = match action.as_str() {
+        "back" => "history.back()",
+        "forward" => "history.forward()",
+        "reload" => "location.reload()",
+        _ => return Err("unknown action".into()),
+    };
+    wv.eval(js).map_err(|e| e.to_string())
+}
+
+///minimizes the current window.
+#[tauri::command]
+async fn win_minimize(window: Window) {
+    let _ = window.minimize();
+}
+
+#[tauri::command]
+async fn win_toggle_maximize(window: Window) {
+    if window.is_maximized().unwrap_or(false) {
+        let _ = window.unmaximize();
+    } else {
+        let _ = window.maximize();
+    }
+}
+
+///returns if the current window is maximized.
+#[tauri::command]
+async fn win_is_maximized(window: Window) -> bool {
+    window.is_maximized().unwrap_or(false)
+}
+
+///handles drag action for window movements.
+#[tauri::command]
+async fn win_drag(window: Window) {
+    let _ = window.start_dragging();
+}
+
+///closes the window.
+#[tauri::command]
+async fn win_close(window: Window) {
+    let _ = window.close();
+}
+
+///queries wether the system has "mica", on Windows 11 this checks if transparency is enabled.
+#[tauri::command]
+fn has_mica(app: AppHandle) -> bool {
+    app.state::<Mica>().0
+}
+
+// --- Settings -------------------------------------------------------------------
+
+///provides settings from the saved settings in settings.json
+#[tauri::command]
+fn get_settings(app: AppHandle) -> data::Settings {
+    app.state::<data::Data>().settings()
+}
+
+///sets new setting/s
+#[tauri::command]
+async fn set_settings(app: AppHandle, settings: data::Settings) -> Result<(), String> {
+    let saved = app.state::<data::Data>().set_settings(settings);
+    if let Some(w) = app.get_window("main") {
+        apply_theme(&w, &saved.theme);
+    }
+    app.emit("settings-changed", saved)
+        .map_err(|e| e.to_string())
+}
+
+///provides the webview version for display in html.
+#[tauri::command]
+fn about_webview() -> String {
+    tauri::webview_version().unwrap_or_else(|_| "unknown".into())
+}
+
+/// Opens an internal page or a web address in the browser's tab strip.
+#[tauri::command]
+fn open_page(app: AppHandle, url: String) {
+    if url.starts_with("about:") || url.starts_with("http://") || url.starts_with("https://") {
+        let _ = app.emit("open-tab", url);
+    }
+}
+
+// --- History --------------------------------------------------------------------
+
+///adds an entry to the browsing history.
+#[tauri::command]
+fn history_add(app: AppHandle, url: String, title: String) {
+    if app.state::<data::Data>().add_history(&url, &title) {
+        let _ = app.emit("history-updated", ());
+    }
+}
+
+#[tauri::command]
+fn history_suggest(app: AppHandle, query: String) -> Vec<data::Suggestion> {
+    app.state::<data::Data>().suggest(&query, 6)
+}
+
+/// Grows (or shrinks back) the UI webview for the address-bar suggestion list.
+#[tauri::command]
+async fn set_suggest_height(app: AppHandle, height: f64) {
+    *app.state::<Suggest>().0.lock().unwrap() = height.clamp(0.0, 400.0);
+    if let Some(w) = app.get_window("main") {
+        layout(&w);
+    }
+}
+
+///provides a list of all entries in the browsing history for display in html.
+#[tauri::command]
+fn history_list(app: AppHandle, query: String) -> Vec<data::Entry> {
+    app.state::<data::Data>().history(&query)
+}
+
+///removes history entry
+#[tauri::command]
+fn history_remove(app: AppHandle, time: u64, url: String) {
+    app.state::<data::Data>().remove(time, &url);
+    let _ = app.emit("history-updated", ());
+}
+
+///deletes history within given range.
+#[tauri::command]
+fn history_clear(app: AppHandle, range: String) {
+    app.state::<data::Data>().clear(&range);
+    let _ = app.emit("history-updated", ());
+}
+
+// --- Extensions -----------------------------------------------------------------
+
+///hands the given extension to store.rs for installation handling
+#[tauri::command]
+async fn install_extension(app: AppHandle, input: String) -> Result<store::ExtInfo, String> {
+    store::install(&app, &input).await
+}
+
+///provides a list of installed extensions for display in html.
+#[tauri::command]
+async fn list_extensions(app: AppHandle) -> Vec<store::ExtInfo> {
+    store::list(&app)
+}
+
+///removes extension file.
+#[tauri::command]
+async fn remove_extension(app: AppHandle, id: String) -> Result<(), String> {
+    store::remove(&app, &id).await
+}
+
+/// Opens the extension's options page (chrome-extension://<id>/<page>) in a new tab.
+#[tauri::command]
+async fn open_extension_options(app: AppHandle, id: String) -> Result<(), String> {
+    let url = store::options_url(&app, &id).await?;
+    app.emit("open-tab", url).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn restart_app(app: AppHandle) {
+    persist(&app);
+    app.restart();
+}
+
+/// this builds the app. the invoke handler gets handed all functions we need to be able to use in our frontend/javascript.
+fn main() {
+    tauri::Builder::default()
+        // captures new cli process launches as tabs in this instance
+        .plugin(tauri_plugin_single_instance::init(|app, args, cwd| {
+            if let Some(url) = url_from_args(&args, Some(Path::new(&cwd))) {
+                let _ = app.emit("open-tab", url);
+            }
+            if let Some(w) = app.get_window("main") {
+                let _ = w.unminimize();
+                let _ = w.show();
+                let _ = w.set_focus();
+            }
+        }))
+        .plugin(tauri_plugin_process::init())
+        .invoke_handler(tauri::generate_handler![
+            new_tab,
+            activate_tab,
+            close_tab,
+            exit_app,
+            navigate,
+            nav,
+            install_extension,
+            list_extensions,
+            remove_extension,
+            open_extension_options,
+            restart_app,
+            get_settings,
+            set_settings,
+            about_webview,
+            open_page,
+            history_add,
+            history_list,
+            history_suggest,
+            history_remove,
+            history_clear,
+            set_suggest_height,
+            take_launch_url,
+            load_session,
+            delete_session,
+            save_tabs,
+            has_mica,
+            win_minimize,
+            win_toggle_maximize,
+            win_is_maximized,
+            win_drag,
+            win_close
+        ])
+        .setup(|app| {
+            // unpacked Chrome extensions go in <app data dir>/extensions
+            let base = app.path().app_data_dir().ok();
+            let ext = base.as_ref().map(|d| d.join("extensions"));
+            if let Some(dir) = &ext {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            let loaded = ext.as_deref().map(store::prepare).unwrap_or_default();
+            let data = data::Data::load(base);
+            let theme = data.settings().theme;
+            app.manage(Ext(ext.clone()));
+            app.manage(Loaded(std::sync::Mutex::new(loaded)));
+            app.manage(Suggest(std::sync::Mutex::new(0.0)));
+            app.manage(data);
+
+            // url given in command line
+            let launch = url_from_args(&std::env::args().collect::<Vec<_>>(), None);
+            app.manage(Launch(std::sync::Mutex::new(launch)));
+
+            // Last session: open tabs and window bounds.
+            let session = read_session(app.handle());
+            let restore = session.window.clone();
+            app.manage(SessionState(std::sync::Mutex::new(session)));
+
+            let window = WindowBuilder::new(app, "main")
+                .title("WebViewer2")
+                .inner_size(1200.0, 800.0)
+                .min_inner_size(640.0, 400.0)
+                // Hidden until position/size are restored, so it doesn't flash at the default spot.
+                .visible(false)
+                // Custom frame: the tab strip is the title bar. With shadow(true), Windows keeps
+                // native resize handles outside the client area and rounds corners on Windows 11.
+                .decorations(false)
+                // Transparent so the Mica backdrop can show through the (transparent) UI webview.
+                .transparent(true)
+                .shadow(true)
+                .build()?;
+
+            // Mica needs Windows 11; on Windows 10 this fails and the UI keeps a solid strip.
+            let mica = window
+                .set_effects(EffectsBuilder::new().effect(Effect::Mica).build())
+                .is_ok();
+            app.manage(Mica(mica));
+            apply_theme(&window, &theme);
+
+            // Restore before reading the size below, so the UI webview gets the right width.
+            if let Some(ws) = &restore {
+                restore_window(&window, ws);
+            }
+
+            let size = window
+                .inner_size()?
+                .to_logical::<f64>(window.scale_factor()?);
+            window.add_child(
+                configure(
+                    WebviewBuilder::new("ui", WebviewUrl::App("index.html".into()))
+                        .transparent(true),
+                    ext.as_ref(),
+                ),
+                LogicalPosition::new(0.0, 0.0),
+                LogicalSize::new(size.width, CHROME_H),
+            )?;
+
+            window.show()?;
+
+            //Window movement gets captured and saved for persistence.
+            let w = window.clone();
+            window.on_window_event(move |e| match e {
+                WindowEvent::Resized(_) => {
+                    layout(&w);
+                    track_window(&w);
+                }
+                WindowEvent::Moved(_) => track_window(&w),
+                WindowEvent::CloseRequested { .. } => persist(w.app_handle()),
+                _ => {}
+            });
+            Ok(())
+        })
+        .run(tauri::generate_context!())
+        .expect("error while running WebViewer2");
+}
