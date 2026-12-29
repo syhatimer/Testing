@@ -1,0 +1,24 @@
+name: essai verre
+on:
+  push:
+    paths: [.github/workflows/verre.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+jobs:
+  web:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.pages.outputs.page_url }}
+    steps:
+      - run: git clone --depth 1 https://github.com/ktiays/UiUi.git .
+      - run: sudo apt-get update && sudo apt-get install -y ninja-build
+      - run: python3 script/web/build.py --backend webgl --build-only --dist dist
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: dist
+      - id: pages
+        uses: actions/deploy-pages@v4
