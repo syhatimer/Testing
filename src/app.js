@@ -72,6 +72,36 @@ async function openTab(url = settings.home) {
 }
 
 
+// Drag to reorder: the held tab lifts like a drop of glass.
+let drag = null;
+function startDrag(e, el, id) {
+  if (e.button !== 0 || e.target.closest(".close")) return;
+  const x0 = e.clientX;
+  drag = { moved: false };
+  el.setPointerCapture(e.pointerId);
+  el.onpointermove = (m) => {
+    const dx = m.clientX - x0;
+    if (!drag.moved && Math.abs(dx) < 5) return;
+    drag.moved = true;
+    el.classList.add("lifted");
+    el.style.transform = `translateX(${dx}px) scale(1.04, 1.18)`;
+  };
+  el.onpointerup = el.onpointercancel = (u) => {
+    el.onpointermove = el.onpointerup = el.onpointercancel = null;
+    if (drag.moved) {
+      const others = [...$("#tabs").children].filter((c) => c !== el);
+      const to = others.filter((c) => { const r = c.getBoundingClientRect(); return r.left + r.width / 2 < u.clientX; }).length;
+      const list = [...tabs];
+      const [item] = list.splice(list.findIndex(([k]) => k === id), 1);
+      list.splice(to, 0, item);
+      tabs.clear();
+      for (const [k, v] of list) tabs.set(k, v);
+    }
+    drag = null;
+    activate(id);
+  };
+}
+
 // Internal pages (settings, extensions) reuse an already-open tab.
 function openInternal(url) {
   const found = [...tabs].find(([, t]) => t.url === url || shown(t.url) === url);
@@ -149,6 +179,7 @@ async function closeTab(id) {
 }
 
 function render() {
+  if (drag?.moved) return; // do not rebuild the bar under the pointer
   const root = $("#tabs");
   root.replaceChildren();
   for (const [id, t] of tabs) {
@@ -167,8 +198,12 @@ function render() {
     x.innerHTML = CLOSE_SVG;
     x.onclick = (e) => { e.stopPropagation(); closeTab(id); };
 
-    el.append(title, x);
-    el.onclick = () => activate(id);
+    const fav = document.createElement("span");
+    fav.className = "fav";
+    fav.textContent = (brief(t.url)[0] || "•").toUpperCase();
+    title.prepend(fav);
+    el.append(x, title);
+    el.onpointerdown = (e) => startDrag(e, el, id);
     el.onauxclick = (e) => { if (e.button === 1) closeTab(id); };
     root.append(el);
   }
