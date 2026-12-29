@@ -1,0 +1,14 @@
+name: exe portable
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: npx --yes @tauri-apps/cli@2 build --no-bundle
+      - uses: actions/upload-artifact@v4
+        with:
+          name: navigateur-portable
+          path: src-tauri/target/release/WebViewer2.exe
+          if-no-files-found: error
