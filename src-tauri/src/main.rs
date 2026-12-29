@@ -17,7 +17,10 @@ use tauri::{
 };
 
 /// Height (logical px) of the UI webview: 40 tab strip + 44 toolbar.
-const CHROME_H: f64 = 92.0;
+static CHROME: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(92);
+fn chrome_h() -> f64 {
+    CHROME.load(std::sync::atomic::Ordering::Relaxed) as f64
+}
 
 struct Ext(Option<PathBuf>);
 
@@ -143,19 +146,19 @@ fn layout(window: &Window) {
         return;
     };
     let size = px.to_logical::<f64>(scale);
-    let content_h = (size.height - CHROME_H).max(0.0);
+    let content_h = (size.height - chrome_h()).max(0.0);
     let extra = *window.app_handle().state::<Suggest>().0.lock().unwrap();
     for (name, wv) in window.app_handle().webviews() {
         if name == "ui" {
             let _ = wv.set_size(Size::Logical(LogicalSize::new(
                 size.width,
-                CHROME_H + extra,
+                chrome_h() + extra,
             )));
         } else if name.starts_with("tab-") {
             // Only moved, not resized: the page keeps its layout while the suggestion list is open.
             let _ = wv.set_position(Position::Logical(LogicalPosition::new(
                 0.0,
-                CHROME_H + extra,
+                chrome_h() + extra,
             )));
             let _ = wv.set_size(Size::Logical(LogicalSize::new(size.width, content_h)));
         }
@@ -385,8 +388,8 @@ async fn new_tab(app: AppHandle, id: String, url: String) -> Result<(), String> 
     window
         .add_child(
             configure(builder, None),
-            LogicalPosition::new(0.0, CHROME_H),
-            LogicalSize::new(size.width, (size.height - CHROME_H).max(0.0)),
+            LogicalPosition::new(0.0, chrome_h()),
+            LogicalSize::new(size.width, (size.height - chrome_h()).max(0.0)),
         )
         .map_err(|e| e.to_string())?;
     show_only(&app, &id);
@@ -438,6 +441,7 @@ async fn nav(app: AppHandle, id: String, action: String) -> Result<(), String> {
         "back" => "history.back()",
         "forward" => "history.forward()",
         "reload" => "location.reload()",
+        "print" => "window.print()",
         _ => return Err("unknown action".into()),
     };
     wv.eval(js).map_err(|e| e.to_string())
@@ -592,6 +596,47 @@ fn restart_app(app: AppHandle) {
     app.restart();
 }
 
+#[tauri::command]
+async fn set_chrome_h(app: AppHandle, height: u32) {
+    CHROME.store(height.clamp(52, 92), std::sync::atomic::Ordering::Relaxed);
+    if let Some(w) = app.get_window("main") {
+        layout(&w);
+    }
+}
+
+#[tauri::command]
+async fn zoom(app: AppHandle, id: String, factor: f64) -> Result<(), String> {
+    let wv = app.get_webview(&label(&id)).ok_or("no such tab")?;
+    wv.set_zoom(factor.clamp(0.5, 3.0)).map_err(|e| e.to_string())
+}
+
+/// Reads the colour at the top of the page. The page itself gets no IPC access.
+#[tauri::command]
+async fn page_color(app: AppHandle, id: String) -> Result<String, String> {
+    const JS: &str = r#"(()=>{const m=document.querySelector('meta[name=theme-color]');
+if(m&&scrollY<10)return m.content;let e=document.elementFromPoint(innerWidth/2,2);
+while(e){const s=getComputedStyle(e);if(s.backgroundImage!=='none')return '';
+const c=s.backgroundColor;if(c!=='transparent'&&!/rgba\(.*,\s*0(\.\d+)?\)/.test(c))return c;e=e.parentElement}
+return 'rgb(255,255,255)'})()"#;
+    let wv = app.get_webview(&label(&id)).ok_or("no such tab")?;
+    let (tx, rx) = tokio::sync::oneshot::channel::<String>();
+    wv.with_webview(move |pw| unsafe {
+        let handler = webview2_com::ExecuteScriptCompletedHandler::create(Box::new(move |_, json| {
+            let _ = tx.send(json);
+            Ok(())
+        }));
+        if let Ok(core) = pw.controller().CoreWebView2() {
+            let _ = core.ExecuteScript(&windows::core::HSTRING::from(JS), &handler);
+        }
+    })
+    .map_err(|e| e.to_string())?;
+    let json = tokio::time::timeout(std::time::Duration::from_secs(2), rx)
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+    Ok(serde_json::from_str(&json).unwrap_or_default())
+}
+
 /// this builds the app. the invoke handler gets handed all functions we need to be able to use in our frontend/javascript.
 fn main() {
     tauri::Builder::default()
@@ -638,7 +683,10 @@ fn main() {
             win_toggle_maximize,
             win_is_maximized,
             win_drag,
-            win_close
+            win_close,
+            set_chrome_h,
+            zoom,
+            page_color
         ])
         .setup(|app| {
             // unpacked Chrome extensions go in <app data dir>/extensions
@@ -700,7 +748,7 @@ fn main() {
                     ext.as_ref(),
                 ),
                 LogicalPosition::new(0.0, 0.0),
-                LogicalSize::new(size.width, CHROME_H),
+                LogicalSize::new(size.width, chrome_h()),
             )?;
 
             window.show()?;
