@@ -464,3 +464,19 @@ body:has(#bar) { background:var(--chrome); color:var(--ink); font:13px/16px -app
 .tab.lifted { z-index:5; transition:none; background:var(--glass); border-radius:18px; backdrop-filter:blur(2px) saturate(200%) brightness(1.05);
   box-shadow:inset 0 0 6px var(--edge), inset 0 1px 1px var(--edge), 0 6px 18px rgba(0,0,0,.22); }
 @media (prefers-reduced-motion:reduce) { .tab { transition:none; } }
+
+/* ===== Safari proportions (92px chrome) ===== */
+#bar { height:54px; padding:9px 12px 7px 19px; gap:12px; }
+#strip { height:38px; padding:0 10px 7px; }
+#tabs, .tab { height:31px; border-radius:16px; }
+#controls { gap:10px; margin-right:12px; }
+.cap, .cap.close-win:hover, .cap.close-win:active { width:14px; height:14px; }
+.group, #capsule { height:38px; border-radius:19px; }
+.group .icon, #bar .group #new { height:32px; width:38px; border-radius:16px; }
+.menu #ext { width:24px; }
+.group .icon svg { width:20px; height:20px; }
+.navg .icon svg { stroke-width:2.1; }
+#capsule #addr { height:36px; }
+#capsule:not(:focus-within) { background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='18' height='18' fill='none' stroke='%236e6e73' stroke-width='1.6' stroke-linecap='round'%3E%3Cpath d='M2 5h14M2 9h14M2 13h9'/%3E%3C/svg%3E"); background-repeat:no-repeat; background-position:14px center; }
+#suggest { top:92px; } #progress { top:90px; }
+html.lg .group, html.lg #capsule { background-color:rgba(255,255,255,.12); backdrop-filter:none; box-shadow:var(--drop); }

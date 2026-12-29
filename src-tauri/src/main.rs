@@ -17,7 +17,7 @@ use tauri::{
 };
 
 /// Height (logical px) of the UI webview: 40 tab strip + 44 toolbar.
-const CHROME_H: f64 = 84.0;
+const CHROME_H: f64 = 92.0;
 
 struct Ext(Option<PathBuf>);
 

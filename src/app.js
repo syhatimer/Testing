@@ -26,6 +26,7 @@ const shown = (url) => {
 // Like Safari: show only the domain until the address bar is focused.
 const brief = (url) => {
   const s = shown(url);
+  if (s === "about:new") return "";
   try { const u = new URL(s); if (/^https?:$/.test(u.protocol)) return u.hostname.replace(/^www\./, ""); } catch {}
   return s;
 };
@@ -200,7 +201,7 @@ function render() {
 
     const fav = document.createElement("span");
     fav.className = "fav";
-    fav.textContent = (brief(t.url)[0] || "•").toUpperCase();
+    fav.textContent = shown(t.url) === "about:settings" ? "⚙" : shown(t.url).startsWith("about:") || !brief(t.url) ? "★" : brief(t.url)[0].toUpperCase();
     title.prepend(fav);
     el.append(x, title);
     el.onpointerdown = (e) => startDrag(e, el, id);
