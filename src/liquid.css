@@ -1,0 +1,29 @@
+:root { --accent:#0a84ff; --gop:45%; --gblur:18px; --ico:18px; --spring:cubic-bezier(.3,1.6,.5,1); --hi:rgba(255,255,255,.85); --fill:rgb(255 255 255 / var(--gop)); }
+@media (prefers-color-scheme:dark) { :root:not([data-theme=light]) { --hi:rgba(255,255,255,.28); --fill:rgb(90 90 96 / var(--gop)); } }
+:root[data-theme=dark] { --hi:rgba(255,255,255,.28); --fill:rgb(90 90 96 / var(--gop)); }
+html.tinted { --ink:var(--fg1); }
+body #bar .group, body #capsule, #panel, #suggest, .tab.active, dialog, body.settings .card, select.field, input.field, button.subtle, button.primary {
+  background-color:var(--fill) !important; border:.5px solid rgb(255 255 255 / .45) !important;
+  backdrop-filter:blur(var(--gblur)) saturate(200%) brightness(1.06);
+  box-shadow:inset 1px 1px 1px var(--hi), inset -1px -1px 1px var(--hi), inset 0 0 8px rgb(255 255 255 / .2), 0 0 0 .5px rgb(0 0 0 / .08), 0 6px 20px rgb(0 0 0 / .13) !important; }
+body.settings .card, dialog, #panel, #suggest { border-radius:22px !important; }
+select.field, input.field, button.subtle, button.primary { border-radius:999px !important; padding-inline:14px; }
+button.primary { background-color:var(--accent) !important; color:#fff; }
+.switch[aria-checked=true] { background:var(--accent) !important; }
+body.settings .navitem { border-radius:999px; }
+body.settings .navitem[aria-current=page] { background:var(--accent); color:#fff; }
+#bar .icon svg { width:var(--ico); height:var(--ico); fill:none; stroke:currentColor; stroke-width:1.7; stroke-linecap:round; stroke-linejoin:round; }
+.icon, .tab, button { transition:transform .35s var(--spring), background-color .2s; }
+#bar .icon:hover { transform:scale(1.12); background:var(--hi); }
+#bar .icon:active, button.subtle:active, button.primary:active { transform:scale(.86); }
+#capsule { transition:box-shadow .25s, transform .35s var(--spring); }
+#capsule:focus-within { transform:scale(1.015); outline:3px solid color-mix(in srgb,var(--accent) 55%,transparent); }
+#panel:not([hidden]), #suggest:not([hidden]), dialog[open] { animation:pop .4s var(--spring); transform-origin:top center; }
+@keyframes pop { from { opacity:0; transform:translateY(-8px) scale(.93); } }
+#panel section { flex:1; min-width:0; }
+#panel input { accent-color:var(--accent); }
+#panel button, #panel select { border:0; border-radius:999px; padding:3px 10px; background:var(--fill); color:inherit; }
+#progress { background:var(--accent); }
+html.clear, html.clear body:not(.settings), html.clear body #bar, html.clear body #strip { background:transparent !important; backdrop-filter:none !important; color-scheme:normal !important; }
+html.still * { animation:none !important; transition:none !important; }
+@media (prefers-reduced-motion:reduce) { * { animation:none !important; transition:none !important; } }

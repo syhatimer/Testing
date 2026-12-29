@@ -11,7 +11,7 @@
     const isDark = root.dataset.theme ? root.dataset.theme === "dark" : dark.matches;
     try {
       scene = LiquidGlass.createGlassScene({ root: document.body, appearance: isDark ? "dark" : "light", backdrop: root.dataset.tint || (isDark ? "#2a2a2c" : "#dcdcde") });
-      for (const el of document.querySelectorAll(".group, #capsule")) scene.addSurface(el, { radius: "capsule", material: "regular" });
+      for (const el of document.querySelectorAll(".group, #capsule, #panel")) scene.addSurface(el, { radius: "capsule", material: "regular" });
       root.classList.add("lg");
     } catch (e) { console.error("liquid glass:", e); root.classList.remove("lg"); }
   }
@@ -20,7 +20,8 @@
   new MutationObserver(start).observe(root, { attributeFilter: ["data-theme", "data-tint"] });
   // The tab being dragged becomes a clear lens.
   new MutationObserver(() => {
-    const el = document.querySelector(".tab.lifted");
+    if (lifted && !lifted.isConnected) lifted = null;
+    const el = document.querySelector(".tab.lifted") ?? document.querySelector(".tab.active");
     if (el === lifted) return;
     surface?.remove();
     lifted = el;

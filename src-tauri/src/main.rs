@@ -637,6 +637,16 @@ return 'rgb(255,255,255)'})()"#;
     Ok(serde_json::from_str(&json).unwrap_or_default())
 }
 
+#[tauri::command]
+async fn set_material(window: Window, mode: String) -> Result<(), String> {
+    let effects = match mode.as_str() {
+        "blur" => Some(EffectsBuilder::new().effect(Effect::Acrylic).build()),
+        "mica" | "tint" => Some(EffectsBuilder::new().effect(Effect::Mica).build()),
+        _ => None,
+    };
+    window.set_effects(effects).map_err(|e| e.to_string())
+}
+
 /// this builds the app. the invoke handler gets handed all functions we need to be able to use in our frontend/javascript.
 fn main() {
     tauri::Builder::default()
@@ -686,7 +696,8 @@ fn main() {
             win_close,
             set_chrome_h,
             zoom,
-            page_color
+            page_color,
+            set_material
         ])
         .setup(|app| {
             // unpacked Chrome extensions go in <app data dir>/extensions
